@@ -39,7 +39,12 @@ func run() error {
 	}
 	defer in.Close()
 
-	d, err := mp3.NewDecoder(in)
+	// The decoded stream is 16bit little endian, and has the same number of
+	// the channels as the input with KeepChannelCount. This is the same
+	// format as what the encoder accepts.
+	d, err := mp3.NewDecoderWithOptions(in, &mp3.DecoderOptions{
+		KeepChannelCount: true,
+	})
 	if err != nil {
 		return err
 	}
@@ -50,12 +55,13 @@ func run() error {
 	}
 	defer out.Close()
 
-	// The decoded stream is always 16bit little endian and 2 channels.
-	// This is the same format as what the encoder accepts.
 	e, err := mp3.NewEncoder(out, &mp3.EncoderOptions{
 		SampleRate:   d.SampleRate(),
-		ChannelCount: 2,
+		ChannelCount: d.ChannelCount(),
 		Bitrate:      *flagBitrate,
+		// Record the length of the stream so that decoders can remove
+		// the padding. This requires that the writer is io.WriteSeeker.
+		InfoFrame: true,
 	})
 	if err != nil {
 		return err

@@ -21,7 +21,8 @@ import (
 // measure calculates the energies, the form factors and the maximum values of
 // the scalefactor bands from xr and xrpow.
 func (g *granule) measure(sfBands []int) {
-	for b := 0; b < numSfBands; b++ {
+	g.setLayout(sfBands)
+	for b := 0; b < g.numBands; b++ {
 		var energy, formFactor float64
 		for _, v := range g.xr[sfBands[b]:sfBands[b+1]] {
 			energy += float64(float32(v * v))
@@ -68,8 +69,8 @@ func clampGain(gain int) int {
 }
 
 // maxScalefac returns the maximum value of the scalefactor of the band b.
-func maxScalefac(b int) int {
-	if b < scalefacLowBands {
+func (g *granule) maxScalefac(b int) int {
+	if b < g.lowBands {
 		return maxScalefacLow
 	}
 	return maxScalefacHigh
@@ -88,14 +89,14 @@ func maxScalefac(b int) int {
 // and the step for the allowed distortion is known without quantizing
 // actually.
 func (g *granule) planNoise() {
-	g.maskSteps = [numSfBands]float32{}
-	g.audible = [numSfBands]bool{}
+	g.maskSteps = [maxBands]float32{}
+	g.audible = [maxBands]bool{}
 	g.anyAudible = false
 	g.maskGain = 210
 	g.maskedGain = maxGlobalGain
 
 	maxStep := float32(math.Inf(-1))
-	for b := 0; b < numSfBands; b++ {
+	for b := 0; b < g.numBands; b++ {
 		if g.formFactors[b] == 0 {
 			continue
 		}
@@ -105,8 +106,8 @@ func (g *granule) planNoise() {
 		}
 		if g.xmin[b] < g.energies[b] {
 			g.audible[b] = true
-			// The last band doesn't have a scalefactor.
-			if b < numScalefacs {
+			// The last bands don't have scalefactors.
+			if b < g.numScalefacs {
 				g.anyAudible = true
 			}
 		}
@@ -129,7 +130,7 @@ func (g *granule) planNoise() {
 	top := float32(math.Inf(-1))
 	bottom := float32(math.Inf(1))
 	fine := float32(math.Inf(1))
-	for b := range g.scalefacs {
+	for b := 0; b < g.numScalefacs; b++ {
 		if !g.audible[b] {
 			continue
 		}
@@ -141,8 +142,13 @@ func (g *granule) planNoise() {
 			bottom = step
 		}
 		// One scalefactor is 4 in the unit of the global gain if
-		// scalefac_scale is 1.
-		if v := step + float32(4*maxScalefac(b)); v < fine {
+		// scalefac_scale is 1. In addition, the gain of a window of a short
+		// block (subblock_gain) is 8.
+		v := step + float32(4*g.maxScalefac(b))
+		if g.numBands != numSfBands {
+			v += 8 * maxSubblockGain
+		}
+		if v < fine {
 			fine = v
 		}
 	}
@@ -172,6 +178,7 @@ func (g *granule) planNoise() {
 //
 // lsf is 0 for MPEG1 and 1 for MPEG2.
 func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
+	g.setLayout(sfBands)
 	steps := g.maskSteps
 	globalGain := g.maskGain + offset
 	if offset > 0 {
@@ -182,7 +189,7 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 		// is the same as the case when a band had all the frequency lines.
 		raise := raiseFactors[offset]
 		top := float32(math.Inf(-1))
-		for b := range g.scalefacs {
+		for b := 0; b < g.numScalefacs; b++ {
 			if !g.audible[b] {
 				continue
 			}
@@ -204,7 +211,7 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 	// Now steps is how much smaller the steps of the bands must be than the
 	// step of the global gain.
 	gain := float32(g.globalGain - 210)
-	for b := range g.scalefacs {
+	for b := 0; b < g.numBands; b++ {
 		if g.audible[b] {
 			steps[b] = gain - steps[b]
 		} else {
@@ -212,22 +219,53 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 		}
 	}
 
+	// The windows of a short block have their own gains, which make the
+	// steps of all the bands of a window smaller by 8. A window uses its
+	// gain when all its audible bands require smaller steps, e.g. when the
+	// window is before an attack and is much quieter than the others.
+	g.subblockGain = [3]int{}
+	if g.numBands != numSfBands {
+		for win := range g.subblockGain {
+			min := float32(math.Inf(1))
+			for b := win; b < g.numBands; b += 3 {
+				if g.audible[b] && steps[b] < min {
+					min = steps[b]
+				}
+			}
+			if math.IsInf(float64(min), 1) || min < 8 {
+				continue
+			}
+			n := int(min / 8)
+			if n > maxSubblockGain {
+				n = maxSubblockGain
+			}
+			g.subblockGain[win] = n
+			for b := win; b < g.numBands; b += 3 {
+				if g.audible[b] {
+					steps[b] -= float32(8 * n)
+				}
+			}
+		}
+	}
+
 	// A scalefactor makes the step smaller by 2^(1/2), which is 2 in the
 	// unit of the global gain, or 2^1 if scalefac_scale is 1.
 	g.scalefacScale = 0
-	for b := range g.scalefacs {
-		if roundToInt(steps[b]/2) > maxScalefac(b) {
+	for b := 0; b < g.numScalefacs; b++ {
+		if roundToInt(steps[b]/2) > g.maxScalefac(b) {
 			g.scalefacScale = 1
 			break
 		}
 	}
 	unit := float32(2 * (1 + g.scalefacScale))
-	for b := range g.scalefacs {
+	g.scalefacs = [maxScalefacs]int{}
+	g.scalefacLens = [maxScalefacs]int{}
+	for b := 0; b < g.numScalefacs; b++ {
 		sf := roundToInt(steps[b] / unit)
 		if sf < 0 {
 			sf = 0
 		}
-		if max := maxScalefac(b); sf > max {
+		if max := g.maxScalefac(b); sf > max {
 			sf = max
 		}
 		g.scalefacs[b] = sf
@@ -238,9 +276,9 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 		// The bands are split into two groups, and the pairs of the numbers
 		// of the bits are limited.
 		var required [2]int
-		for b, sf := range g.scalefacs {
+		for b, sf := range g.scalefacs[:g.numScalefacs] {
 			group := 0
-			if b >= scalefacLowBands {
+			if b >= g.lowBands {
 				group = 1
 			}
 			if n := bitLen(sf); n > required[group] {
@@ -252,15 +290,15 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 			if lens[0] < required[0] || lens[1] < required[1] {
 				continue
 			}
-			n := scalefacLowBands*lens[0] + (numScalefacs-scalefacLowBands)*lens[1]
+			n := g.lowBands*lens[0] + (g.numScalefacs-g.lowBands)*lens[1]
 			if best < 0 || n < g.part2Length {
 				best = c
 				g.part2Length = n
 			}
 		}
 		g.scalefacCompress = best
-		for b := range g.scalefacLens {
-			if b < scalefacLowBands {
+		for b := 0; b < g.numScalefacs; b++ {
+			if b < g.lowBands {
 				g.scalefacLens[b] = scalefacLensMpeg1[best][0]
 			} else {
 				g.scalefacLens[b] = scalefacLensMpeg1[best][1]
@@ -271,9 +309,13 @@ func (g *granule) setScalefacs(offset int, sfBands []int, lsf int) {
 
 	// The bands are split into four groups, and each group can have any
 	// number of the bits in its range.
+	partitions := &scalefacPartitionsMpeg2
+	if g.numScalefacs != numScalefacs {
+		partitions = &scalefacPartitionsShortMpeg2
+	}
 	var lens [len(scalefacPartitionsMpeg2)]int
 	b := 0
-	for p, n := range scalefacPartitionsMpeg2 {
+	for p, n := range partitions {
 		for _, sf := range g.scalefacs[b : b+n] {
 			if l := bitLen(sf); l > lens[p] {
 				lens[p] = l

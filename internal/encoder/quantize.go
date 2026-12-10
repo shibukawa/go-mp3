@@ -62,6 +62,24 @@ const (
 	scalefacLowBands = 11
 	maxScalefacLow   = 15
 	maxScalefacHigh  = 7
+
+	// numShortSfBands is the number of the scalefactor bands for short
+	// blocks. A granule of short blocks has three windows, and each of them
+	// has its own frequency lines.
+	numShortSfBands = 13
+
+	// maxBands is the maximum number of the bands of a granule. A band here
+	// is a range of the frequency lines that share a scalefactor: a
+	// scalefactor band for long blocks, or a window of a scalefactor band
+	// for short blocks.
+	maxBands = 3 * numShortSfBands
+
+	// maxScalefacs is the maximum number of the scalefactors. The windows
+	// of the last scalefactor band for short blocks don't have scalefactors.
+	maxScalefacs = maxBands - 3
+
+	// scalefacLowBandsShort is scalefacLowBands for short blocks.
+	scalefacLowBandsShort = 18
 )
 
 // scalefacLensMpeg1[scalefac_compress] is the numbers of the bits of the
@@ -72,8 +90,12 @@ var scalefacLensMpeg1 = [16][2]int{
 }
 
 // scalefacPartitionsMpeg2 is the numbers of the scalefactor bands that share
-// the same number of the bits in MPEG2.
-var scalefacPartitionsMpeg2 = [4]int{6, 5, 5, 5}
+// the same number of the bits in MPEG2, and scalefacPartitionsShortMpeg2 is
+// the ones for short blocks.
+var (
+	scalefacPartitionsMpeg2      = [4]int{6, 5, 5, 5}
+	scalefacPartitionsShortMpeg2 = [4]int{9, 9, 9, 9}
+)
 
 // raiseFactors[d] is how much the allowed distortion of a scalefactor band
 // is raised per frequency line of the band, relative to the allowed
@@ -88,6 +110,14 @@ var raiseFactors [maxGlobalGain + 1]float32
 // scalefactor amplifies the values in the domain of the power of 3/4.
 // A scalefactor makes the quantizer step smaller by 2^(-(1+scalefac_scale)/2).
 var scalefacMultipliers [2][maxScalefacLow + 1]float32
+
+// subblockMultipliers[subblock_gain] is the factor by which the gain of
+// a window of a short block amplifies the values in the domain of the power
+// of 3/4. subblock_gain makes the quantizer step smaller by 2^(-2).
+var subblockMultipliers [maxSubblockGain + 1]float32
+
+// maxSubblockGain is the maximum value of subblock_gain (3 bits).
+const maxSubblockGain = 7
 
 var (
 	// quantizeSteps[g] is the inverse of the quantizer step for the global
@@ -119,6 +149,9 @@ func init() {
 	}
 	for d := range raiseFactors {
 		raiseFactors[d] = float32((math.Pow(2, 3.0/8.0*float64(d)) - 1) / consts.SamplesPerGr)
+	}
+	for i := range subblockMultipliers {
+		subblockMultipliers[i] = float32(math.Pow(2, 0.75*2*float64(i)))
 	}
 	for scale := range scalefacMultipliers {
 		for sf := range scalefacMultipliers[scale] {
@@ -218,7 +251,26 @@ func costClass(max int32) int8 {
 
 // granule is the data of one channel of one granule.
 type granule struct {
-	// xr is the frequency lines.
+	// blockType is the block type.
+	blockType int
+
+	// switchRegion1Start is the index of the frequency line where the
+	// region 1 of the big-values region starts if the block type is not
+	// normal. The regions are fixed in this case.
+	switchRegion1Start int
+
+	// bands is the boundaries of the bands in the frequency lines.
+	// numBands is the number of the bands, numScalefacs is the number of the
+	// bands with scalefactors, and lowBands is the number of the bands
+	// whose scalefactors can be 4 bits.
+	bands        []int
+	numBands     int
+	numScalefacs int
+	lowBands     int
+
+	// xr is the frequency lines. For short blocks, the lines are in the
+	// order of the bitstream: the lines of each window of each scalefactor
+	// band are contiguous.
 	xr [consts.SamplesPerGr]float32
 
 	// xrpow is |xr|^(3/4).
@@ -235,24 +287,24 @@ type granule struct {
 	// energies is the energies of the scalefactor bands, formFactors is the
 	// sums of sqrt(|xr|) of them, and maxXrpows is the maximum values of
 	// xrpow of them.
-	energies    [numSfBands]float32
-	formFactors [numSfBands]float32
-	maxXrpows   [numSfBands]float32
+	energies    [maxBands]float32
+	formFactors [maxBands]float32
+	maxXrpows   [maxBands]float32
 
 	// xmin is the allowed distortion (the masking thresholds) of the
 	// scalefactor bands.
-	xmin [numSfBands]float32
+	xmin [maxBands]float32
 
 	// maskSteps is the quantizer steps of the scalefactor bands with which
 	// the quantization noise is at xmin, in the unit of the global gain
 	// (2^(1/4)) without its offset 210.
-	maskSteps [numSfBands]float32
+	maskSteps [maxBands]float32
 
 	// audible indicates whether each scalefactor band has an audible
 	// component (a component over xmin). Only audible bands use
 	// scalefactors. anyAudible indicates whether any of the bands with a
 	// scalefactor is audible.
-	audible    [numSfBands]bool
+	audible    [maxBands]bool
 	anyAudible bool
 
 	// maskGain is the largest global gain with which the quantization noise
@@ -263,14 +315,17 @@ type granule struct {
 	// masked entirely are encoded.
 	maskedGain int
 
-	scalefacs    [numScalefacs]int
-	scalefacLens [numScalefacs]int // The numbers of the bits of the scalefactors.
+	scalefacs    [maxScalefacs]int
+	scalefacLens [maxScalefacs]int // The numbers of the bits of the scalefactors.
 	part2Length  int               // The number of the bits of the scalefactors in total.
 
 	// The members below are the side information.
 
 	scalefacCompress int
 	scalefacScale    int
+
+	// subblockGain is the gains of the windows of a short block.
+	subblockGain [3]int
 
 	part23Length int
 	bigValues    int // The number of the pairs in the big-values region.
@@ -280,6 +335,24 @@ type granule struct {
 	region0Count int
 	region1Count int
 	count1Table  int
+
+	// region1Start and region2Start are the indices of the frequency lines
+	// where the regions 1 and 2 of the big-values region start.
+	region1Start int
+	region2Start int
+}
+
+// setLayout sets the boundaries of the bands.
+func (g *granule) setLayout(bands []int) {
+	g.bands = bands
+	g.numBands = len(bands) - 1
+	if g.numBands == numSfBands {
+		g.numScalefacs = numScalefacs
+		g.lowBands = scalefacLowBands
+	} else {
+		g.numScalefacs = maxScalefacs
+		g.lowBands = scalefacLowBandsShort
+	}
 }
 
 // prepare calculates the values used by the quantizer from xr.
@@ -299,14 +372,22 @@ func (g *granule) quantize(offset int, sfBands []int, lsf int) int {
 
 	// Apply the scalefactors.
 	multipliers := &scalefacMultipliers[g.scalefacScale]
-	max := g.maxXrpows[numSfBands-1]
+	max := float32(0)
 	g.scaled = g.xrpow
-	for b, sf := range g.scalefacs {
-		m := multipliers[sf]
+	for b := 0; b < g.numBands; b++ {
+		m := float32(1)
+		if b < g.numScalefacs {
+			m = multipliers[g.scalefacs[b]]
+		}
+		if g.blockType == blockTypeShort {
+			// The explicit conversion prevents the compiler from fusing the
+			// operations.
+			m = float32(m * subblockMultipliers[g.subblockGain[b%3]])
+		}
 		if v := g.maxXrpows[b] * m; v > max {
 			max = v
 		}
-		if sf == 0 {
+		if m == 1 {
 			continue
 		}
 		band := g.scaled[sfBands[b]:sfBands[b+1]]
@@ -325,7 +406,7 @@ func (g *granule) quantize(offset int, sfBands []int, lsf int) int {
 	// The bands under the masking thresholds are not audible, and are not
 	// worth encoding unless the noise of the audible bands is low enough.
 	if g.globalGain > g.maskedGain {
-		for b, audible := range g.audible {
+		for b, audible := range g.audible[:g.numBands] {
 			if audible {
 				continue
 			}
@@ -347,11 +428,12 @@ func (g *granule) quantize(offset int, sfBands []int, lsf int) int {
 // clear makes the granule silent.
 func (g *granule) clear() {
 	g.ix = [consts.SamplesPerGr]int32{}
-	g.scalefacs = [numScalefacs]int{}
-	g.scalefacLens = [numScalefacs]int{}
+	g.scalefacs = [maxScalefacs]int{}
+	g.scalefacLens = [maxScalefacs]int{}
 	g.part2Length = 0
 	g.scalefacCompress = 0
 	g.scalefacScale = 0
+	g.subblockGain = [3]int{}
 	g.part23Length = 0
 	g.bigValues = 0
 	g.count1 = 0
@@ -360,6 +442,8 @@ func (g *granule) clear() {
 	g.region0Count = 0
 	g.region1Count = 0
 	g.count1Table = 0
+	g.region1Start = 0
+	g.region2Start = 0
 }
 
 // countBits determines how to encode ix with Huffman codes, updates the
@@ -467,11 +551,36 @@ func (g *granule) countBigValueBits(sfBands []int, end int) int {
 	g.tableSelect = [3]int{}
 	g.region0Count = 0
 	g.region1Count = 0
+	g.region1Start = 0
+	g.region2Start = 0
 	if end == 0 {
 		return 0
 	}
 
 	var costs bigValueCosts
+	if g.blockType != blockTypeNormal {
+		// There are only two regions, and their boundary is fixed.
+		for r := 0; r < 2; r++ {
+			costs.bits[r+1] = costs.bits[r]
+			lo, hi := 0, g.switchRegion1Start
+			if r == 1 {
+				lo, hi = g.switchRegion1Start, consts.SamplesPerGr
+			}
+			if hi > end {
+				hi = end
+			}
+			if lo < hi {
+				max := vec.PairCosts(&costs.bits[r+1], &pairCosts, g.ix[lo:hi])
+				costs.classes[r] = costClass(max)
+			}
+		}
+		g.region1Start = g.switchRegion1Start
+		g.region2Start = consts.SamplesPerGr
+		g.tableSelect[0] = costs.regionTable(0, 1)
+		g.tableSelect[1] = costs.regionTable(1, 2)
+		return costs.regionBits(0, 1, costs.classes[0]) + costs.regionBits(1, 2, costs.classes[1])
+	}
+
 	for b := 0; b < numSfBands; b++ {
 		costs.bits[b+1] = costs.bits[b]
 		lo, hi := sfBands[b], sfBands[b+1]
@@ -543,17 +652,19 @@ func (g *granule) countBigValueBits(sfBands []int, end int) int {
 	g.tableSelect[0] = costs.regionTable(0, b1)
 	g.tableSelect[1] = costs.regionTable(b1, b2)
 	g.tableSelect[2] = costs.regionTable(b2, numSfBands)
+	g.region1Start = sfBands[b1]
+	g.region2Start = sfBands[b2]
 	return best
 }
 
 // write writes the scalefactors and the Huffman-coded frequency lines.
-func (g *granule) write(w *bits.Writer, sfBands []int) {
-	for i, sf := range g.scalefacs {
+func (g *granule) write(w *bits.Writer) {
+	for i, sf := range g.scalefacs[:g.numScalefacs] {
 		w.Write(uint32(sf), g.scalefacLens[i])
 	}
 
-	region1Start := sfBands[g.region0Count+1]
-	region2Start := sfBands[g.region0Count+g.region1Count+2]
+	region1Start := g.region1Start
+	region2Start := g.region2Start
 
 	value := func(i int) int {
 		if g.xr[i] < 0 {

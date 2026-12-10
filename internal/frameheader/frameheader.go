@@ -16,8 +16,6 @@ package frameheader
 
 import (
 	"errors"
-	"fmt"
-	"io"
 
 	"github.com/shibukawa/go-mp3/internal/consts"
 )
@@ -50,16 +48,33 @@ func (f FrameHeader) SamplingFrequency() consts.SamplingFrequency {
 	return consts.SamplingFrequency(int(f&0x00000c00) >> 10)
 }
 
+// SamplingFrequencyValue returns the sampling frequency in Hz.
 func (f FrameHeader) SamplingFrequencyValue() (int, error) {
+	freq := 0
 	switch f.SamplingFrequency() {
 	case 0:
-		return 44100 >> uint(f.LowSamplingFrequency()), nil
+		freq = 44100
 	case 1:
-		return 48000 >> uint(f.LowSamplingFrequency()), nil
+		freq = 48000
 	case 2:
-		return 32000 >> uint(f.LowSamplingFrequency()), nil
+		freq = 32000
+	default:
+		return 0, errors.New("mp3: frame header has invalid sample frequency")
 	}
-	return 0, errors.New("mp3: frame header has invalid sample frequency")
+	switch f.ID() {
+	case consts.Version2:
+		freq >>= 1
+	case consts.Version2_5:
+		freq >>= 2
+	}
+	return freq, nil
+}
+
+// SfBandIndices returns the boundaries of the scalefactor bands for long
+// blocks and short blocks.
+func (f FrameHeader) SfBandIndices() (long, short []int) {
+	t := &consts.SfBandIndices[consts.SfBandVersionIndex(f.ID())][f.SamplingFrequency()]
+	return t[consts.SfBandIndicesLong], t[consts.SfBandIndicesShort]
 }
 
 // PaddingBit returns the padding bit stored in position 9
@@ -186,14 +201,47 @@ func (f FrameHeader) Bitrate() int {
 	return bitrates[f.LowSamplingFrequency()][f.Layer()-1][f.BitrateIndex()]
 }
 
+// IsFreeFormat reports whether the bitrate of the frame is not in the table
+// of the bitrates (free format). The size of such a frame is not known from
+// its header.
+func (f FrameHeader) IsFreeFormat() bool {
+	return f.BitrateIndex() == 0
+}
+
+// IsCompatible reports whether g can follow f in the same stream: the MPEG
+// version, the layer and the sampling frequency must be the same, and a free
+// format frame doesn't follow a frame with a regular bitrate and vice versa.
+func (f FrameHeader) IsCompatible(g FrameHeader) bool {
+	const mask = 0x001e0c00 // version, layer and sampling frequency
+	return (f^g)&mask == 0 && f.IsFreeFormat() == g.IsFreeFormat()
+}
+
+// FrameSize returns the size of the frame in bytes including the header.
+//
+// FrameSize returns an error if the frame is a free format one.
 func (f FrameHeader) FrameSize() (int, error) {
+	if f.IsFreeFormat() {
+		return 0, errors.New("mp3: the frame size of a free format frame is not available")
+	}
+	return f.FrameSizeForBitrate(f.Bitrate())
+}
+
+// FrameSizeForBitrate returns the size of the frame in bytes including the
+// header, supposing that the bitrate is the given one in bits per second.
+func (f FrameHeader) FrameSizeForBitrate(bitrate int) (int, error) {
 	freq, err := f.SamplingFrequencyValue()
 	if err != nil {
 		return 0, err
 	}
+	switch f.Layer() {
+	case consts.Layer1:
+		return (12*bitrate/freq + f.PaddingBit()) * 4, nil
+	case consts.Layer2:
+		return 144*bitrate/freq + f.PaddingBit(), nil
+	}
 	// A frame has 144*bitrate/freq bytes in MPEG1 and half of that in MPEG2
 	// as MPEG2 has only one granule. The padding byte is added after that.
-	size := (144*f.Bitrate()/freq)>>uint(f.LowSamplingFrequency()) + f.PaddingBit()
+	size := (144*bitrate/freq)>>uint(f.LowSamplingFrequency()) + f.PaddingBit()
 	return size, nil
 }
 
@@ -223,51 +271,7 @@ func (f FrameHeader) NumberOfChannels() int {
 	return 2
 }
 
-type FullReader interface {
-	ReadFull([]byte) (int, error)
-}
-
-func Read(source FullReader, position int64) (h FrameHeader, startPosition int64, err error) {
-	buf := make([]byte, 4)
-	if n, err := source.ReadFull(buf); n < 4 {
-		if err == io.EOF {
-			if n == 0 {
-				// Expected EOF
-				return 0, 0, io.EOF
-			}
-			return 0, 0, &consts.UnexpectedEOF{"readHeader (1)"}
-		}
-		return 0, 0, err
-	}
-
-	b1 := uint32(buf[0])
-	b2 := uint32(buf[1])
-	b3 := uint32(buf[2])
-	b4 := uint32(buf[3])
-	header := FrameHeader((b1 << 24) | (b2 << 16) | (b3 << 8) | (b4 << 0))
-	for !header.IsValid() {
-		b1 = b2
-		b2 = b3
-		b3 = b4
-
-		buf := make([]byte, 1)
-		if _, err := source.ReadFull(buf); err != nil {
-			if err == io.EOF {
-				return 0, 0, &consts.UnexpectedEOF{"readHeader (2)"}
-			}
-			return 0, 0, err
-		}
-		b4 = uint32(buf[0])
-		header = FrameHeader((b1 << 24) | (b2 << 16) | (b3 << 8) | (b4 << 0))
-		position++
-	}
-
-	// If we get here we've found the sync word, and can decode the header
-	// which is in the low 20 bits of the 32-bit sync+header word.
-
-	if header.BitrateIndex() == 0 {
-		return 0, 0, fmt.Errorf("mp3: free bitrate format is not supported. Header word is 0x%08x at position %d",
-			header, position)
-	}
-	return header, position, nil
+// New returns a frame header from the four bytes.
+func New(b []byte) FrameHeader {
+	return FrameHeader(uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]))
 }

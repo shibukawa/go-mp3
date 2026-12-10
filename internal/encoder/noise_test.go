@@ -18,6 +18,8 @@ import (
 	"math"
 	"math/rand"
 	"testing"
+
+	"github.com/shibukawa/go-mp3/internal/consts"
 )
 
 // granuleForTesting returns a granule whose spectrum falls by tilt dB over
@@ -32,7 +34,7 @@ func granuleForTesting(sfBands []int, tilt, offset float64) *granule {
 	}
 	g.prepare()
 	g.measure(sfBands)
-	for b := range g.xmin {
+	for b := 0; b < numSfBands; b++ {
 		g.xmin[b] = g.energies[b] * float32(math.Pow(10, -offset/10))
 	}
 	g.planNoise()
@@ -62,9 +64,10 @@ func noiseToMaskRatios(g *granule, sfBands []int) [numSfBands]float64 {
 func TestNoiseShaping(t *testing.T) {
 	for _, sampleRate := range []int{44100, 22050} {
 		sfBands := sfBandsForTesting(sampleRate)
-		lsf, _, _ := sampleRateIndex(sampleRate)
+		version, _, _ := sampleRateIndex(sampleRate)
+		lsf := lowSamplingFrequency(version)
 		g := granuleForTesting(sfBands, 60, 20)
-		for b, audible := range g.audible {
+		for b, audible := range g.audible[:numSfBands] {
 			if !audible {
 				t.Fatalf("%d Hz: band %d must be audible", sampleRate, b)
 			}
@@ -111,7 +114,7 @@ func TestNoiseShaping(t *testing.T) {
 			}
 		}
 		if n := g.quantize(-g.maskGain+100, sfBands, lsf); n < tooManyBits {
-			if g.scalefacs != [numScalefacs]int{} || g.part2Length != 0 {
+			if g.scalefacs != [maxScalefacs]int{} || g.part2Length != 0 {
 				t.Errorf("%d Hz: scalefactors must not be used with a low global gain: %v", sampleRate, g.scalefacs)
 			}
 		}
@@ -169,7 +172,7 @@ func TestNoiseShapingMasked(t *testing.T) {
 
 	// The masked bands are encoded if the noise is low enough.
 	g.quantize(g.maskedGain-g.maskGain, sfBands, 0)
-	if g.scalefacs != [numScalefacs]int{} {
+	if g.scalefacs != [maxScalefacs]int{} {
 		t.Errorf("scalefactors must not be used: %v", g.scalefacs)
 	}
 	for b := range masked {
@@ -181,12 +184,25 @@ func TestNoiseShapingMasked(t *testing.T) {
 
 func TestScalefacLens(t *testing.T) {
 	rnd := rand.New(rand.NewSource(1))
-	sfBands := sfBandsForTesting(44100)
-	for i := 0; i < 2000; i++ {
+	long := sfBandsForTesting(44100)
+	short := shortBandBoundaries(consts.SfBandIndices[0][0][consts.SfBandIndicesShort])
+	for i := 0; i < 4000; i++ {
 		lsf := i % 2
+		// Long blocks and short blocks
+		sfBands := long
+		count := numScalefacs
+		low := scalefacLowBands
+		partitions := scalefacPartitionsMpeg2
+		if i/2%2 == 1 {
+			sfBands = short
+			count = maxScalefacs
+			low = scalefacLowBandsShort
+			partitions = scalefacPartitionsShortMpeg2
+		}
+
 		g := &granule{maskGain: 180 + rnd.Intn(60)}
 		spread := float32(1 + rnd.Intn(70))
-		for b := range g.scalefacs {
+		for b := 0; b < count; b++ {
 			if rnd.Intn(8) == 0 {
 				continue
 			}
@@ -197,12 +213,12 @@ func TestScalefacLens(t *testing.T) {
 		g.setScalefacs(rnd.Intn(40)-20, sfBands, lsf)
 
 		// The numbers of the bits must be what a decoder expects.
-		var lens [numScalefacs]int
+		var lens [maxScalefacs]int
 		if lsf == 0 {
 			slen := scalefacLensMpeg1[g.scalefacCompress]
-			for b := range lens {
+			for b := 0; b < count; b++ {
 				lens[b] = slen[0]
-				if b >= scalefacLowBands {
+				if b >= low {
 					lens[b] = slen[1]
 				}
 			}
@@ -217,11 +233,14 @@ func TestScalefacLens(t *testing.T) {
 				g.scalefacCompress & 3,
 			}
 			b := 0
-			for p, n := range scalefacPartitionsMpeg2 {
+			for p, n := range partitions {
 				for j := 0; j < n; j++ {
 					lens[b] = slen[p]
 					b++
 				}
+			}
+			if b != count {
+				t.Fatalf("the partitions must have %d scalefactors but %d", count, b)
 			}
 		}
 		if g.scalefacLens != lens {
@@ -230,7 +249,13 @@ func TestScalefacLens(t *testing.T) {
 
 		sum := 0
 		for b, sf := range g.scalefacs {
-			if sf < 0 || sf > maxScalefac(b) || sf >= 1<<uint(lens[b]) {
+			if b >= count {
+				if sf != 0 {
+					t.Fatalf("lsf %d: band %d: the scalefactor must be 0", lsf, b)
+				}
+				continue
+			}
+			if sf < 0 || sf > g.maxScalefac(b) || sf >= 1<<uint(lens[b]) {
 				t.Fatalf("lsf %d: band %d: the scalefactor %d doesn't fit into %d bits", lsf, b, sf, lens[b])
 			}
 			if sf != 0 && !g.audible[b] {

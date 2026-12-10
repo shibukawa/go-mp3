@@ -193,6 +193,77 @@ type psyModel struct {
 	// msLevelDifferences[sfb] is the masking level difference of the
 	// scalefactor band sfb for the middle/side stereo.
 	msLevelDifferences [numSfBands]float32
+
+	// shortRatioBands[sfb] is the scalefactor bands for long blocks that
+	// the scalefactor band sfb for short blocks overlaps. The weights are
+	// the ratios of the overlaps to the band sfb.
+	shortRatioBands [numShortSfBands][]binWeight
+
+	// shortAbsoluteThresholds[sfb] is the absolute threshold of hearing of
+	// one window of the scalefactor band sfb for short blocks, in the unit
+	// of the energy of the frequency lines.
+	shortAbsoluteThresholds [numShortSfBands]float32
+
+	// shortLevelDifferences is msLevelDifferences for short blocks.
+	shortLevelDifferences [numShortSfBands]float32
+}
+
+// linePowerPerBinPower is the ratio of the energy of the frequency lines to
+// the power of the FFT bins of the same frequencies for a stationary signal.
+//
+// For a white noise whose variance is v, the power of a bin is
+// (3/8 * fftSize) * v with the Hann window, and the energy of a line is
+// v / (32 * 9): the filterbank splits the signal into 32 subbands, and MDCT
+// for long blocks is scaled by 2/18 for the decoder's IMDCT. A line is
+// fftSize / (2 * 576) bins wide.
+const linePowerPerBinPower = 1.0 / (32 * 9) / (3.0 / 8.0 * fftSize) / (fftSize / (2.0 * consts.SamplesPerGr))
+
+// setShortBands prepares for short blocks. long and short are the boundaries
+// of the scalefactor bands for long blocks and short blocks.
+func (m *psyModel) setShortBands(sampleRate int, long, short []int) {
+	for sfb := 0; sfb < numShortSfBands; sfb++ {
+		// One frequency line of a short block is as wide as three lines of
+		// a long block. In addition, the energy of a window of a short block
+		// is the same as the energy of a long block for a stationary signal:
+		// the lines are 1/3, and MDCT for short blocks is scaled by 2/6
+		// instead of 2/18.
+		lo, hi := 3*short[sfb], 3*short[sfb+1]
+		ath := 0.0
+		for b := 0; b < numSfBands; b++ {
+			l, h := long[b], long[b+1]
+			if l < lo {
+				l = lo
+			}
+			if h > hi {
+				h = hi
+			}
+			if l >= h {
+				continue
+			}
+			m.shortRatioBands[sfb] = append(m.shortRatioBands[sfb], binWeight{
+				bin:    b,
+				weight: float32(float64(h-l) / float64(hi-lo)),
+			})
+			ath += float64(m.absoluteThresholds[b]) * linePowerPerBinPower * float64(h-l) / float64(long[b+1]-long[b])
+		}
+		m.shortAbsoluteThresholds[sfb] = float32(ath)
+
+		z := bark(float64(lo+hi) / 2 * float64(sampleRate) / (2 * consts.SamplesPerGr))
+		m.shortLevelDifferences[sfb] = float32(math.Pow(10, 1.25*(1-math.Cos(math.Pi*math.Min(z, 15.5)/15.5))-2.5))
+	}
+}
+
+// shortRatio returns the ratio of the masking threshold to the energy for
+// the scalefactor band sfb for short blocks. ratios is the ratios for long
+// blocks.
+func (m *psyModel) shortRatio(ratios *[numSfBands]float32, sfb int) float32 {
+	// The explicit conversions prevent the compiler from fusing the
+	// operations.
+	r := float32(0)
+	for _, w := range m.shortRatioBands[sfb] {
+		r += float32(ratios[w.bin] * w.weight)
+	}
+	return r
 }
 
 func newPsyModel(sampleRate int, sfBands []int) *psyModel {

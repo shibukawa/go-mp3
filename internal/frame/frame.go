@@ -39,10 +39,18 @@ func init() {
 	}
 }
 
+// MaxSamplesPerFrame is the maximum number of the samples per channel in one
+// frame.
+const MaxSamplesPerFrame = consts.SamplesPerGr * consts.GranulesMpeg1
+
 type Frame struct {
 	header   frameheader.FrameHeader
 	sideInfo *sideinfo.SideInfo
 	mainData *maindata.MainData
+
+	// muted indicates that the frame cannot be decoded and is treated as
+	// silence.
+	muted bool
 
 	mainDataBits *bits.Bits
 	store        [2][32][18]float32
@@ -67,40 +75,47 @@ func readCRC(source FullReader) error {
 	return nil
 }
 
-func Read(source FullReader, position int64, prev *Frame) (frame *Frame, startPosition int64, err error) {
-	h, pos, err := frameheader.Read(source, position)
-	if err != nil {
-		return nil, 0, err
+// Read reads a frame whose header is h. The header must be already read from
+// source.
+//
+// frameSize is the size of the frame in bytes including the header.
+// prev is the previous frame, which can be nil.
+//
+// Read returns an error only when the frame cannot be read from source.
+// If the frame is read but cannot be decoded, e.g. the content is broken or
+// the main data in the previous frames (the bit reservoir) is missing, Read
+// returns a muted frame, which is decoded as silence.
+func Read(source FullReader, h frameheader.FrameHeader, frameSize int, prev *Frame) (*Frame, error) {
+	if h.Layer() != consts.Layer3 {
+		return nil, fmt.Errorf("mp3: only layer3 (want %d; got %d) is supported", consts.Layer3, h.Layer())
 	}
 
+	mainDataSize := frameSize - 4 - h.SideInfoSize()
+	if h.ProtectionBit() == 0 {
+		mainDataSize -= 2
+	}
+	if mainDataSize < 0 {
+		return nil, fmt.Errorf("mp3: the size of the frame is too small: %d", frameSize)
+	}
 	if h.ProtectionBit() == 0 {
 		if err := readCRC(source); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-	}
-
-	if h.ID() == consts.Version2_5 {
-		return nil, 0, fmt.Errorf("mp3: MPEG version 2.5 is not supported")
-	}
-	if h.Layer() != consts.Layer3 {
-		return nil, 0, fmt.Errorf("mp3: only layer3 (want %d; got %d) is supported", consts.Layer3, h.Layer())
 	}
 
 	si, err := sideinfo.Read(source, h)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
-	// If there's not enough main data in the bit reservoir,
-	// signal to calling function so that decoding isn't done!
 	// Get main data (scalefactors and Huffman coded frequency data)
 	var prevM *bits.Bits
 	if prev != nil {
 		prevM = prev.mainDataBits
 	}
-	md, mdb, err := maindata.Read(source, prevM, h, si)
+	md, mdb, err := maindata.Read(source, prevM, h, si, mainDataSize)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	nf := &Frame{
 		header:       h,
@@ -108,20 +123,65 @@ func Read(source FullReader, position int64, prev *Frame) (frame *Frame, startPo
 		mainData:     md,
 		mainDataBits: mdb,
 	}
+	if md == nil {
+		nf.muted = true
+		nf.sideInfo = &sideinfo.SideInfo{}
+		nf.mainData = &maindata.MainData{}
+	}
 	if prev != nil {
 		nf.store = prev.store
 		nf.v_vec = prev.v_vec
 		nf.v_pos = prev.v_pos
 	}
-	return nf, pos, nil
+	return nf, nil
 }
 
-func (f *Frame) SamplingFrequency() (int, error) {
-	return f.header.SamplingFrequencyValue()
+// NewMuted returns a muted frame that follows prev, which can be nil.
+//
+// Decoding a muted frame after the last frame of a stream outputs the
+// samples that remain in the decoder.
+func NewMuted(h frameheader.FrameHeader, prev *Frame) *Frame {
+	nf := &Frame{
+		header:   h,
+		sideInfo: &sideinfo.SideInfo{},
+		mainData: &maindata.MainData{},
+		muted:    true,
+	}
+	if prev != nil {
+		nf.mainDataBits = prev.mainDataBits
+		nf.store = prev.store
+		nf.v_vec = prev.v_vec
+		nf.v_pos = prev.v_pos
+	}
+	return nf
 }
 
-func (f *Frame) Decode() []byte {
-	out := make([]byte, f.header.BytesPerFrame())
+// NumberOfChannels returns the number of the channels of the frame.
+func (f *Frame) NumberOfChannels() int {
+	return f.header.NumberOfChannels()
+}
+
+// DropReservoir discards the main data that is kept for the following
+// frames (the bit reservoir). This must be called when the next frame in the
+// stream is lost: the frames after that are muted until they can be decoded
+// without the lost data.
+func (f *Frame) DropReservoir() {
+	f.mainDataBits = nil
+}
+
+// IsMuted reports whether the frame is treated as silence as this cannot be
+// decoded.
+func (f *Frame) IsMuted() bool {
+	return f.muted
+}
+
+// Decode decodes the frame into pcm and returns the number of the samples per
+// channel. pcm[0] is the left channel and pcm[1] is the right channel.
+// If the frame is single channel, only pcm[0] is filled.
+//
+// The samples are in the range of [-1, 1], but can be a little out of the
+// range.
+func (f *Frame) Decode(pcm *[2][MaxSamplesPerFrame]float32) int {
 	nch := f.header.NumberOfChannels()
 	for gr := 0; gr < f.header.Granules(); gr++ {
 		for ch := 0; ch < nch; ch++ {
@@ -133,13 +193,12 @@ func (f *Frame) Decode() []byte {
 			f.antialias(gr, ch)
 			f.hybridSynthesis(gr, ch)
 			f.frequencyInversion(gr, ch)
-			f.subbandSynthesis(gr, ch, out[consts.SamplesPerGr*4*gr:])
+			f.subbandSynthesis(gr, ch, pcm[ch][consts.SamplesPerGr*gr:consts.SamplesPerGr*(gr+1)])
 		}
 	}
-	return out
+	return consts.SamplesPerGr * f.header.Granules()
 }
 
-// requantizeGainLong returns the gain for the scalefactor band of long blocks.
 func (f *Frame) requantizeGainLong(gr, ch, sfb int) float64 {
 	sf_mult := 0.5
 	if f.sideInfo.ScalefacScale[gr][ch] != 0 {
@@ -175,11 +234,7 @@ func (f *Frame) requantizeProcess(gr, ch, is_pos int, gain float64) {
 }
 
 func getSfBandIndicesArray(header *frameheader.FrameHeader) ([]int, []int) {
-	sfreq := header.SamplingFrequency() // Setup sampling frequency index
-	lsf := header.LowSamplingFrequency()
-	sfBandIndicesShort := consts.SfBandIndices[lsf][sfreq][consts.SfBandIndicesShort]
-	sfBandIndicesLong := consts.SfBandIndices[lsf][sfreq][consts.SfBandIndicesLong]
-	return sfBandIndicesLong, sfBandIndicesShort
+	return header.SfBandIndices()
 }
 
 func (f *Frame) requantize(gr int, ch int) {
@@ -367,15 +422,11 @@ func (f *Frame) stereoProcessIntensityShort(gr int, sfb int) {
 
 func (f *Frame) stereo(gr int) {
 	if f.header.UseMSStereo() {
-		// Determine how many frequency lines to transform
-		i := 1
-		if f.sideInfo.Count1[gr][0] > f.sideInfo.Count1[gr][1] {
-			i = 0
-		}
-		max_pos := int(f.sideInfo.Count1[gr][i])
-		// Do the actual processing
+		// Transform all the frequency lines. The lines after the last
+		// non-zero line are zeros, but their positions are not known here
+		// for short blocks, whose lines are already reordered.
 		const invSqrt2 = math.Sqrt2 / 2
-		for i := 0; i < max_pos; i++ {
+		for i := 0; i < consts.SamplesPerGr; i++ {
 			left := (f.mainData.Is[gr][0][i] + f.mainData.Is[gr][1][i]) * invSqrt2
 			right := (f.mainData.Is[gr][0][i] - f.mainData.Is[gr][1][i]) * invSqrt2
 			f.mainData.Is[gr][0][i] = left
@@ -521,11 +572,10 @@ func init() {
 	}
 }
 
-func (f *Frame) subbandSynthesis(gr int, ch int, out []byte) {
+func (f *Frame) subbandSynthesis(gr int, ch int, out []float32) {
 	var s_vec [32]float32
 	var sums [32]float32
 
-	nch := f.header.NumberOfChannels()
 	d := &f.mainData.Is[gr][ch]
 	v := &f.v_vec[ch]
 	pos := f.v_pos[ch]
@@ -549,32 +599,7 @@ func (f *Frame) subbandSynthesis(gr int, ch int, out []byte) {
 			p = (pos + 128*i + 96) & (len(v) - 1)
 			vec.AddMul(sums[:], v[p:p+32], consts.SynthesisWindow[64*i+32:64*i+64])
 		}
-		for i, sum := range sums { // Store 32 samples in outdata vector
-			// sum now contains time sample 32*ss+i. Convert to 16-bit signed int
-			samp := int(sum * 32767)
-			if samp > 32767 {
-				samp = 32767
-			} else if samp < -32767 {
-				samp = -32767
-			}
-			s := int16(samp)
-			idx := 4 * (32*ss + i)
-			if nch == 1 {
-				// We always run in stereo mode and duplicate channels here for mono.
-				out[idx] = byte(s)
-				out[idx+1] = byte(s >> 8)
-				out[idx+2] = byte(s)
-				out[idx+3] = byte(s >> 8)
-				continue
-			}
-			if ch == 0 {
-				out[idx] = byte(s)
-				out[idx+1] = byte(s >> 8)
-			} else {
-				out[idx+2] = byte(s)
-				out[idx+3] = byte(s >> 8)
-			}
-		}
+		copy(out[32*ss:], sums[:]) // Store 32 samples in outdata vector
 	}
 	f.v_pos[ch] = pos
 }

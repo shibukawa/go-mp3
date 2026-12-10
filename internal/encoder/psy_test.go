@@ -56,11 +56,11 @@ func TestFastLog2(t *testing.T) {
 }
 
 func sfBandsForTesting(sampleRate int) []int {
-	lsf, index, ok := sampleRateIndex(sampleRate)
+	version, index, ok := sampleRateIndex(sampleRate)
 	if !ok {
 		panic("not reached")
 	}
-	return consts.SfBandIndices[lsf][index][consts.SfBandIndicesLong]
+	return consts.SfBandIndices[version][index][consts.SfBandIndicesLong]
 }
 
 func TestPsyModelTables(t *testing.T) {

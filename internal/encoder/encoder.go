@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package encoder implements an MPEG-1/2 Audio Layer III encoder.
+// Package encoder implements an MPEG-1/2/2.5 Audio Layer III encoder.
 //
-// The encoder uses only long blocks. A psychoacoustic model (psy.go) estimates
-// the masking thresholds, and the quantization noise is shaped along them by
-// scalefactors (noise.go). The bitrate is constant, and the bit reservoir is
-// used to spend more bits on the granules that are harder to encode.
+// A psychoacoustic model (psy.go) estimates the masking thresholds, and the
+// quantization noise is shaped along them by scalefactors (noise.go). Short
+// blocks are used at attacks to keep the noise from spreading before them
+// (block.go). The bitrate is constant, and the bit reservoir is used to spend
+// more bits on the granules that are harder to encode.
 package encoder
 
 import (
@@ -32,18 +33,44 @@ const headerSize = 4
 
 // SampleRates returns the supported sample rates in Hz.
 func SampleRates() []int {
-	return []int{32000, 44100, 48000, 16000, 22050, 24000}
+	return []int{32000, 44100, 48000, 16000, 22050, 24000, 8000, 11025, 12000}
 }
 
 // Bitrates returns the supported bitrates in bits per second for the given
 // sample rate, or nil if the sample rate is not supported.
 func Bitrates(sampleRate int) []int {
-	lsf, _, ok := sampleRateIndex(sampleRate)
+	version, _, ok := sampleRateIndex(sampleRate)
 	if !ok {
 		return nil
 	}
-	return bitrates[lsf][1:]
+	return versionBitrates(version)[1:]
 }
+
+// versionBitrates returns the bitrates for the version, indexed by the
+// bitrate index of a frame header.
+func versionBitrates(version int) []int {
+	switch version {
+	case versionMpeg1:
+		return bitrates[0]
+	case versionMpeg2:
+		return bitrates[1]
+	}
+	// The higher bitrates are useless for the low sample rates of MPEG2.5:
+	// a frame would be larger than what the side information can
+	// represent.
+	return bitrates[1][:maxBitrateIndexMpeg2_5+1]
+}
+
+// maxBitrateIndexMpeg2_5 is the maximum bitrate index for MPEG2.5 (64kbps).
+const maxBitrateIndexMpeg2_5 = 8
+
+// The versions of MPEG. The values are the indices of
+// consts.SfBandIndices.
+const (
+	versionMpeg1 = iota
+	versionMpeg2
+	versionMpeg2_5
+)
 
 // bitrates is the bitrates of Layer III, indexed by the bitrate index of a
 // frame header. The index 0 (free format) is not supported.
@@ -56,17 +83,26 @@ var bitrates = [2][]int{
 		64000, 80000, 96000, 112000, 128000, 144000, 160000},
 }
 
-// sampleRateIndex returns whether the sample rate is a low sampling frequency
-// one (MPEG2), and the sampling frequency index of a frame header.
-func sampleRateIndex(sampleRate int) (lsf int, index int, ok bool) {
-	for lsf := 0; lsf < 2; lsf++ {
+// sampleRateIndex returns the version of MPEG for the sample rate, and the
+// sampling frequency index of a frame header.
+func sampleRateIndex(sampleRate int) (version int, index int, ok bool) {
+	for version := versionMpeg1; version <= versionMpeg2_5; version++ {
 		for i, r := range [...]int{44100, 48000, 32000} {
-			if r>>uint(lsf) == sampleRate {
-				return lsf, i, true
+			if r>>uint(version) == sampleRate {
+				return version, i, true
 			}
 		}
 	}
 	return 0, 0, false
+}
+
+// lowSamplingFrequency returns 0 for MPEG1, and 1 for MPEG2 and MPEG2.5,
+// which have the same format except for the sample rates.
+func lowSamplingFrequency(version int) int {
+	if version == versionMpeg1 {
+		return 0
+	}
+	return 1
 }
 
 // Encoder is an MP3 encoder.
@@ -75,12 +111,42 @@ type Encoder struct {
 	bitrate    int
 	nch        int
 
-	lsf          int // 0 for MPEG1, 1 for MPEG2
+	version      int // versionMpeg1, versionMpeg2 or versionMpeg2_5
+	lsf          int // 0 for MPEG1, 1 for MPEG2 and MPEG2.5
 	srIndex      int
 	brIndex      int
 	granules     int // The number of granules in one frame.
 	sideInfoSize int
+
+	// sfBands is the boundaries of the scalefactor bands for long blocks.
+	// shortSfBands is the ones for short blocks, and shortBands is the
+	// boundaries of the bands of short blocks in the order of the bitstream
+	// (see shortBandBoundaries). shortOrder is the order of the frequency
+	// lines of short blocks (see shortLineOrder).
 	sfBands      []int
+	shortSfBands []int
+	shortBands   []int
+	shortOrder   *[consts.SamplesPerGr]int16
+
+	// shortBlocks indicates whether short blocks are used.
+	shortBlocks bool
+
+	// blockType is the block type of the last granule.
+	blockType int
+
+	// As the block type of a granule depends on whether the next granule
+	// has an attack, a frame is encoded when the next frame is given.
+	// pending is the samples of the frame that is not encoded yet, and
+	// pendingAttacks is whether each granule of the frame has an attack.
+	pending        [2][]float32
+	hasPending     bool
+	pendingAttacks [2]bool
+
+	detectors [2]attackDetector
+
+	// lateAttack indicates whether the last granule has an attack in its
+	// last two thirds, which the next block also has in its windows.
+	lateAttack bool
 
 	// paddingRem is the accumulated remainder of the frame size in bytes
 	// multiplied by sampleRate.
@@ -97,12 +163,20 @@ type Encoder struct {
 	// reservoir is the current size of the bit reservoir in bytes.
 	reservoir int
 
+	// framesSinceFlush is the number of the frames encoded after the last
+	// Flush, or -1 if Flush is never called.
+	framesSinceFlush int
+
 	// refOffset is the moving average of the offsets of the global gains
 	// from the ideal ones, with which the quantization noise is at the
 	// masking thresholds. This represents the quality that the stream can
 	// keep on average.
 	refOffset    float64
 	hasRefOffset bool
+
+	// refCount is the number of the granules that the reference offset is
+	// based on, up to refWarmUpGranules.
+	refCount int
 
 	analyzers [2]analyzer
 	pcm       [2][]float32
@@ -143,18 +217,19 @@ type Encoder struct {
 // sampleRate is the sample rate in Hz, bitrate is the bitrate in bits per
 // second, and channels is the number of the channels (1 or 2).
 func New(sampleRate, bitrate, channels int) (*Encoder, error) {
-	lsf, srIndex, ok := sampleRateIndex(sampleRate)
+	version, srIndex, ok := sampleRateIndex(sampleRate)
 	if !ok {
 		return nil, fmt.Errorf("mp3: sample rate %d is not supported: must be one of %v", sampleRate, SampleRates())
 	}
+	lsf := lowSamplingFrequency(version)
 	brIndex := 0
-	for i, b := range bitrates[lsf] {
+	for i, b := range versionBitrates(version) {
 		if i > 0 && b == bitrate {
 			brIndex = i
 		}
 	}
 	if brIndex == 0 {
-		return nil, fmt.Errorf("mp3: bitrate %d is not supported for the sample rate %d: must be one of %v", bitrate, sampleRate, bitrates[lsf][1:])
+		return nil, fmt.Errorf("mp3: bitrate %d is not supported for the sample rate %d: must be one of %v", bitrate, sampleRate, versionBitrates(version)[1:])
 	}
 	if channels != 1 && channels != 2 {
 		return nil, fmt.Errorf("mp3: the number of channels must be 1 or 2 but %d", channels)
@@ -164,11 +239,16 @@ func New(sampleRate, bitrate, channels int) (*Encoder, error) {
 		sampleRate: sampleRate,
 		bitrate:    bitrate,
 		nch:        channels,
+		version:    version,
 		lsf:        lsf,
 		srIndex:    srIndex,
 		brIndex:    brIndex,
 		granules:   consts.GranulesMpeg1 >> uint(lsf),
-		sfBands:    consts.SfBandIndices[lsf][srIndex][consts.SfBandIndicesLong],
+
+		framesSinceFlush: -1,
+		sfBands:          consts.SfBandIndices[version][srIndex][consts.SfBandIndicesLong],
+		shortSfBands:     consts.SfBandIndices[version][srIndex][consts.SfBandIndicesShort],
+		shortBlocks:      true,
 	}
 	if lsf == 0 {
 		e.sideInfoSize = 17
@@ -186,14 +266,25 @@ func New(sampleRate, bitrate, channels int) (*Encoder, error) {
 		}
 		// main_data_begin is 8 bits.
 		e.maxReservoir = 255
-		// The size of the largest frame (160kbps) at the sample rate.
-		e.maxBufferBits = 72 * 160000 / sampleRate * 8
+		// The size of the largest frame at the sample rate.
+		b := versionBitrates(version)
+		e.maxBufferBits = 72 * b[len(b)-1] / sampleRate * 8
 	}
 	for ch := range e.pcm {
 		e.pcm[ch] = make([]float32, e.SamplesPerFrame())
+		e.pending[ch] = make([]float32, e.SamplesPerFrame())
 	}
+	e.shortBands = shortBandBoundaries(e.shortSfBands)
+	e.shortOrder = shortLineOrder(e.shortSfBands)
 	e.psy = newPsyModel(sampleRate, e.sfBands)
+	e.psy.setShortBands(sampleRate, e.sfBands, e.shortSfBands)
 	return e, nil
+}
+
+// SetShortBlocks sets whether short blocks are used for attacks.
+// The default is true.
+func (e *Encoder) SetShortBlocks(enabled bool) {
+	e.shortBlocks = enabled
 }
 
 // SamplesPerFrame returns the number of the samples per channel in one frame.
@@ -213,15 +304,95 @@ func (e *Encoder) EncodeFrame(dst []byte, pcm []int16) []byte {
 	if len(pcm) != n*e.nch {
 		panic(fmt.Sprintf("encoder: len(pcm) must be %d but %d", n*e.nch, len(pcm)))
 	}
-
 	for ch := 0; ch < e.nch; ch++ {
 		buf := e.pcm[ch]
 		for i := range buf {
 			buf[i] = float32(pcm[i*e.nch+ch]) / 32768
 		}
+	}
+	return e.encodeFrame(dst)
+}
+
+// EncodeFrameFloat32 is the same as EncodeFrame except that the samples are
+// floating point numbers in the range of [-1, 1].
+func (e *Encoder) EncodeFrameFloat32(dst []byte, pcm []float32) []byte {
+	n := e.SamplesPerFrame()
+	if len(pcm) != n*e.nch {
+		panic(fmt.Sprintf("encoder: len(pcm) must be %d but %d", n*e.nch, len(pcm)))
+	}
+	for ch := 0; ch < e.nch; ch++ {
+		buf := e.pcm[ch]
+		for i := range buf {
+			buf[i] = pcm[i*e.nch+ch]
+		}
+	}
+	return e.encodeFrame(dst)
+}
+
+// encodeFrame consumes the samples in e.pcm as one frame.
+//
+// The frame is kept until the next frame is given, and the previous frame is
+// encoded instead.
+func (e *Encoder) encodeFrame(dst []byte) []byte {
+	// All the channels have the same block type, which the middle/side
+	// stereo requires.
+	var early, late [2]bool
+	for ch := 0; ch < e.nch; ch++ {
+		var a, b [2]bool
+		e.detectors[ch].detect(e.pcm[ch], a[:e.granules], b[:e.granules])
 		for gr := 0; gr < e.granules; gr++ {
-			samples := buf[gr*consts.SamplesPerGr : (gr+1)*consts.SamplesPerGr]
-			e.analyzers[ch].analyze(samples, &e.grs[gr][ch].xr)
+			early[gr] = early[gr] || a[gr]
+			late[gr] = late[gr] || b[gr]
+		}
+	}
+	// attacks is whether each granule must be a short block.
+	var attacks [2]bool
+	for gr := 0; gr < e.granules; gr++ {
+		attacks[gr] = e.shortBlocks && (early[gr] || e.lateAttack)
+		e.lateAttack = late[gr]
+	}
+
+	if e.hasPending {
+		dst = e.encodePending(dst, attacks[0])
+	}
+	e.pcm, e.pending = e.pending, e.pcm
+	e.pendingAttacks = attacks
+	e.hasPending = true
+	return dst
+}
+
+// encodePending encodes the frame that is kept. nextAttack indicates whether
+// the first granule of the next frame has an attack.
+func (e *Encoder) encodePending(dst []byte, nextAttack bool) []byte {
+	e.hasPending = false
+
+	for gr := 0; gr < e.granules; gr++ {
+		next := nextAttack
+		if gr+1 < e.granules {
+			next = e.pendingAttacks[gr+1]
+		}
+		e.blockType = nextBlockType(e.blockType, e.pendingAttacks[gr], next)
+
+		for ch := 0; ch < e.nch; ch++ {
+			samples := e.pending[ch][gr*consts.SamplesPerGr : (gr+1)*consts.SamplesPerGr]
+			g := &e.grs[gr][ch]
+			g.blockType = e.blockType
+			e.analyzers[ch].filter(samples)
+			e.analyzers[ch].mdct(&g.xr, g.blockType)
+			if g.blockType == blockTypeShort {
+				// Sort the lines in the order of the bitstream.
+				xr := g.xr
+				for i, j := range e.shortOrder {
+					g.xr[i] = xr[j]
+				}
+				g.setLayout(e.shortBands)
+				// The region 0 is the first three scalefactor bands.
+				g.switchRegion1Start = 3 * e.shortSfBands[3]
+			} else {
+				g.setLayout(e.sfBands)
+				// The region 0 is the first eight scalefactor bands.
+				g.switchRegion1Start = e.sfBands[8]
+			}
 			e.transform(gr, ch, samples)
 		}
 	}
@@ -257,6 +428,19 @@ func (e *Encoder) EncodeFrame(dst []byte, pcm []int16) []byte {
 	if maxReservoir < 0 {
 		maxReservoir = 0
 	}
+	// The bits in the reservoir are lost at Flush. If Flush is called, do
+	// not use the reservoir for a while, as Flush might be called again
+	// soon, and then recover gradually.
+	if e.framesSinceFlush >= 0 {
+		n := e.framesSinceFlush - flushHoldOffFrames
+		if n < 0 {
+			n = 0
+		}
+		if n < flushRecoveryFrames {
+			maxReservoir = maxReservoir * n / flushRecoveryFrames
+		}
+		e.framesSinceFlush++
+	}
 
 	// Quantize the frequency lines.
 	meanBits := slot * 8 / e.granules
@@ -272,7 +456,7 @@ func (e *Encoder) EncodeFrame(dst []byte, pcm []int16) []byte {
 		for ch := 0; ch < e.nch; ch++ {
 			g := &e.grs[gr][ch]
 			start := e.w.BitLen()
-			g.write(&e.w, e.sfBands)
+			g.write(&e.w)
 			if got := e.w.BitLen() - start; got != g.part23Length {
 				panic(fmt.Sprintf("encoder: the main data must be %d bits but %d bits", g.part23Length, got))
 			}
@@ -301,8 +485,23 @@ func (e *Encoder) EncodeFrame(dst []byte, pcm []int16) []byte {
 	return e.appendFixedFrames(dst)
 }
 
+// flushHoldOffFrames is the number of the frames after Flush that don't use
+// the bit reservoir, and flushRecoveryFrames is the number of the frames
+// after them to recover the size of the reservoir.
+const (
+	flushHoldOffFrames  = 8
+	flushRecoveryFrames = 16
+)
+
 // Flush appends all the remaining encoded bytes to dst.
+//
+// The bits saved for the following frames (the bit reservoir) are given up.
 func (e *Encoder) Flush(dst []byte) []byte {
+	if e.hasPending {
+		dst = e.encodePending(dst, false)
+	}
+	e.framesSinceFlush = 0
+
 	// The rest of the bit reservoir is no longer used.
 	n := -len(e.mainData)
 	for _, s := range e.slots {
@@ -417,11 +616,33 @@ func (e *Encoder) shapeNoise(gr int, ms bool) {
 	// thresholds to the energies in the MDCT domain.
 	for ch := range grs {
 		g := &grs[ch]
-		g.measure(e.sfBands)
+		g.measure(g.bands)
 		var ratios [numSfBands]float32
 		e.psy.thresholdRatios(&ratios, &powers[ch], &states[ch])
-		for b, r := range ratios {
-			g.xmin[b] = r * g.energies[b]
+		if g.blockType != blockTypeShort {
+			for b, r := range ratios {
+				g.xmin[b] = r * g.energies[b]
+			}
+			continue
+		}
+		// The model is for long blocks. Each window of a short block has the
+		// ratio of the same frequencies.
+		for sfb := 0; sfb < numShortSfBands; sfb++ {
+			r := e.psy.shortRatio(&ratios, sfb)
+			ath := e.psy.shortAbsoluteThresholds[sfb]
+			for win := 0; win < 3; win++ {
+				b := 3*sfb + win
+				xmin := float32(r * g.energies[b])
+				if xmin < ath {
+					xmin = ath
+				}
+				// If the threshold is not lower than the energy, the band is
+				// masked entirely.
+				if xmin > g.energies[b] {
+					xmin = g.energies[b]
+				}
+				g.xmin[b] = xmin
+			}
 		}
 	}
 
@@ -431,7 +652,11 @@ func (e *Encoder) shapeNoise(gr int, ms bool) {
 		// from different directions, but is masked to some extent (ISO/IEC
 		// 11172-3 Annex D.2.4).
 		mid, side := &grs[0], &grs[1]
-		for b, mld := range e.psy.msLevelDifferences {
+		for b := 0; b < mid.numBands; b++ {
+			mld := e.psy.msLevelDifferences[b%numSfBands]
+			if mid.blockType == blockTypeShort {
+				mld = e.psy.shortLevelDifferences[b/3]
+			}
 			m, s := mid.xmin[b], side.xmin[b]
 			if v := minFloat32(s, mld*side.energies[b]); v > m {
 				mid.xmin[b] = v
@@ -492,7 +717,7 @@ func (e *Encoder) quantizeGranule(gr int, meanBits, reservoirBits, maxReservoirB
 	quantize := func(offset int) int {
 		n := 0
 		for i := range grs {
-			n += grs[i].quantize(offset, e.sfBands, e.lsf)
+			n += grs[i].quantize(offset, grs[i].bands, e.lsf)
 			if n >= tooManyBits {
 				return tooManyBits
 			}
@@ -527,6 +752,11 @@ func (e *Encoder) quantizeGranule(gr int, meanBits, reservoirBits, maxReservoirB
 		if min := meanBits - (maxReservoirBits - reservoirBits); budget < min {
 			budget = min
 		}
+		// The reference offset is not reliable yet at the beginning of the
+		// stream. Do not save bits with it.
+		if e.refCount < refWarmUpGranules && budget < meanBits {
+			budget = meanBits
+		}
 		// Leave some bits for the following granules.
 		if max := meanBits + reservoirBits*3/4; budget > max {
 			budget = max
@@ -558,19 +788,28 @@ func (e *Encoder) quantizeGranule(gr int, meanBits, reservoirBits, maxReservoirB
 	}
 
 	if e.hasRefOffset {
-		e.refOffset += float64(0.1 * (float64(offset) - e.refOffset))
+		// The reference offset is the plain average at the beginning of the
+		// stream, and then the moving average.
+		rate := 1 / float64(e.refCount+1)
+		if rate < 0.1 {
+			rate = 0.1
+		}
+		e.refOffset += float64(rate * (float64(offset) - e.refOffset))
 	} else {
 		e.refOffset = float64(offset)
 		e.hasRefOffset = true
 	}
+	if e.refCount < refWarmUpGranules {
+		e.refCount++
+	}
 	return n
 }
 
+// refWarmUpGranules is the number of the granules at the beginning of the
+// stream for which the reference offset is not reliable.
+const refWarmUpGranules = 8
+
 func (e *Encoder) writeHeader(padding int, ms bool) {
-	version := consts.Version1
-	if e.lsf == 1 {
-		version = consts.Version2
-	}
 	mode := consts.ModeSingleChannel
 	modeExtension := 0
 	if e.nch == 2 {
@@ -582,12 +821,25 @@ func (e *Encoder) writeHeader(padding int, ms bool) {
 		}
 	}
 
+	e.writeHeaderBits(e.brIndex, padding, mode, modeExtension)
+}
+
+// writeHeaderBits writes a frame header with the given values.
+func (e *Encoder) writeHeaderBits(brIndex int, padding int, mode consts.Mode, modeExtension int) {
+	version := consts.Version1
+	switch e.version {
+	case versionMpeg2:
+		version = consts.Version2
+	case versionMpeg2_5:
+		version = consts.Version2_5
+	}
+
 	w := &e.w
 	w.Write(0x7ff, 11) // Sync word
 	w.Write(uint32(version), 2)
 	w.Write(uint32(consts.Layer3), 2)
 	w.Write(1, 1) // Protection bit (no CRC)
-	w.Write(uint32(e.brIndex), 4)
+	w.Write(uint32(brIndex), 4)
 	w.Write(uint32(e.srIndex), 2)
 	w.Write(uint32(padding), 1)
 	w.Write(0, 1) // Private bit
@@ -596,6 +848,14 @@ func (e *Encoder) writeHeader(padding int, ms bool) {
 	w.Write(0, 1) // Copyright
 	w.Write(1, 1) // Original
 	w.Write(0, 2) // Emphasis
+}
+
+// StreamSize returns the size in bytes of the stream that consists of the
+// given number of the frames.
+func (e *Encoder) StreamSize(frames int64) int64 {
+	// See encodeFrame for the size of a frame.
+	num := int64(144 * e.bitrate >> uint(e.lsf))
+	return frames * num / int64(e.sampleRate)
 }
 
 func (e *Encoder) writeSideInfo(mainDataBegin int) {
@@ -635,12 +895,25 @@ func (e *Encoder) writeSideInfo(mainDataBegin int) {
 			} else {
 				w.Write(uint32(g.scalefacCompress), 9)
 			}
-			w.Write(0, 1) // window_switching_flag: long blocks only
-			for _, t := range g.tableSelect {
-				w.Write(uint32(t), 5)
+			if g.blockType == blockTypeNormal {
+				w.Write(0, 1) // window_switching_flag
+				for _, t := range g.tableSelect {
+					w.Write(uint32(t), 5)
+				}
+				w.Write(uint32(g.region0Count), 4)
+				w.Write(uint32(g.region1Count), 3)
+			} else {
+				w.Write(1, 1) // window_switching_flag
+				w.Write(uint32(g.blockType), 2)
+				w.Write(0, 1) // mixed_block_flag
+				// There are two regions, whose boundary is fixed.
+				for _, t := range g.tableSelect[:2] {
+					w.Write(uint32(t), 5)
+				}
+				for _, v := range g.subblockGain {
+					w.Write(uint32(v), 3)
+				}
 			}
-			w.Write(uint32(g.region0Count), 4)
-			w.Write(uint32(g.region1Count), 3)
 			if e.lsf == 0 {
 				w.Write(0, 1) // preflag
 			}

@@ -38,13 +38,19 @@ func readHuffman(m *bits.Bits, header frameheader.FrameHeader, sideInfo *sideinf
 	// Determine region boundaries
 	region_1_start := 0
 	region_2_start := 0
+	l, _ := header.SfBandIndices()
 	if (sideInfo.WinSwitchFlag[gr][ch] == 1) && (sideInfo.BlockType[gr][ch] == 2) {
-		region_1_start = 36                  // sfb[9/3]*3=36
+		region_1_start = 36 // sfb[9/3]*3=36
+		if header.ID() == consts.Version2_5 {
+			// The boundary depends on the sampling frequency in MPEG 2.5.
+			if sideInfo.MixedBlockFlag[gr][ch] != 0 {
+				region_1_start = l[8]
+			} else {
+				region_1_start = l[6]
+			}
+		}
 		region_2_start = consts.SamplesPerGr // No Region2 for short block case.
 	} else {
-		sfreq := header.SamplingFrequency()
-		lsf := header.LowSamplingFrequency()
-		l := consts.SfBandIndices[lsf][sfreq][consts.SfBandIndicesLong]
 		i := sideInfo.Region0Count[gr][ch] + 1
 		if i < 0 || len(l) <= i {
 			// TODO: Better error messages (#3)
