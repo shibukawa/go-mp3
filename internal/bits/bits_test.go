@@ -17,7 +17,7 @@ package bits_test
 import (
 	"testing"
 
-	. "github.com/hajimehoshi/go-mp3/internal/bits"
+	. "github.com/shibukawa/go-mp3/internal/bits"
 )
 
 func TestBits(t *testing.T) {
@@ -43,5 +43,33 @@ func TestBits(t *testing.T) {
 	}
 	if b.Bits(12) != 2764 /* 101011001100 */ {
 		t.Fail()
+	}
+}
+
+func TestWriter(t *testing.T) {
+	w := &Writer{}
+	w.Write(0x5, 4)     // 0101
+	w.Write(0xffff5, 4) // 0101 (the upper bits must be ignored)
+	w.Write(0, 0)
+	w.Write(0x2a, 6)        // 101010
+	w.Write(0xdeadbeef, 32) // 32 bits across byte boundaries
+	w.Write(1, 1)
+	if got, want := w.BitLen(), 47; got != want {
+		t.Errorf("BitLen() = %d, want %d", got, want)
+	}
+
+	b := New(w.Bytes())
+	if got, want := w.BitLen(), 48; got != want {
+		t.Errorf("BitLen() after Bytes() = %d, want %d", got, want)
+	}
+	for _, c := range []struct{ n, want int }{{8, 0x55}, {6, 0x2a}, {16, 0xdead}, {16, 0xbeef}, {1, 1}, {1, 0}} {
+		if got := b.Bits(c.n); got != c.want {
+			t.Errorf("Bits(%d) = %#x, want %#x", c.n, got, c.want)
+		}
+	}
+
+	w.Reset()
+	if got := w.BitLen(); got != 0 {
+		t.Errorf("BitLen() after Reset() = %d, want 0", got)
 	}
 }

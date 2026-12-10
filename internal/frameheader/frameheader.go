@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/hajimehoshi/go-mp3/internal/consts"
+	"github.com/shibukawa/go-mp3/internal/consts"
 )
 
 // A mepg1FrameHeader is MPEG1 Layer 1-3 frame header
@@ -191,8 +191,9 @@ func (f FrameHeader) FrameSize() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	size := ((144*f.Bitrate())/freq +
-		int(f.PaddingBit())) >> uint(f.LowSamplingFrequency())
+	// A frame has 144*bitrate/freq bytes in MPEG1 and half of that in MPEG2
+	// as MPEG2 has only one granule. The padding byte is added after that.
+	size := (144*f.Bitrate()/freq)>>uint(f.LowSamplingFrequency()) + f.PaddingBit()
 	return size, nil
 }
 

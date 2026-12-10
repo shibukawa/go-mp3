@@ -18,9 +18,9 @@ import (
 	"errors"
 	"io"
 
-	"github.com/hajimehoshi/go-mp3/internal/consts"
-	"github.com/hajimehoshi/go-mp3/internal/frame"
-	"github.com/hajimehoshi/go-mp3/internal/frameheader"
+	"github.com/shibukawa/go-mp3/internal/consts"
+	"github.com/shibukawa/go-mp3/internal/frame"
+	"github.com/shibukawa/go-mp3/internal/frameheader"
 )
 
 // A Decoder is a MP3-decoded stream.

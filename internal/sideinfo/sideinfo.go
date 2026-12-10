@@ -18,9 +18,9 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/hajimehoshi/go-mp3/internal/bits"
-	"github.com/hajimehoshi/go-mp3/internal/consts"
-	"github.com/hajimehoshi/go-mp3/internal/frameheader"
+	"github.com/shibukawa/go-mp3/internal/bits"
+	"github.com/shibukawa/go-mp3/internal/consts"
+	"github.com/shibukawa/go-mp3/internal/frameheader"
 )
 
 type FullReader interface {
